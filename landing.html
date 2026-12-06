@@ -1300,7 +1300,6 @@ details[open] .pm::after{transform:rotate(0)}
       </form>
       <div class="done" id="done" role="status" tabindex="-1" hidden>
         <p>Спасибо, заявка у&nbsp;нас. Позвоним или напишем вам в&nbsp;мессенджер, чтобы договориться об&nbsp;интервью: с&nbsp;него начинается знакомство. На&nbsp;встрече оценим точку и&nbsp;договоримся о&nbsp;целях и&nbsp;задачах. Если выйдет, что мы вам не&nbsp;подходим, скажем прямо и&nbsp;объясним почему. — Андрей Лифорт и&nbsp;команда</p>
-        <p class="tool">Это макет: заявка никуда не&nbsp;ушла.</p>
       </div>
     </div>
   </div>
@@ -1338,6 +1337,434 @@ details[open] .pm::after{transform:rotate(0)}
   <button type="button" class="mk-b" id="mk-b" aria-expanded="false" aria-controls="mk-p">Макет</button>
 </div>
 
+<!-- prirost-form:begin -->
+<script>
+/*!
+ * site-form.js — отправка заявок с сайта в CRM агентства «Прирост».
+ *
+ *   PrirostForm.attach(formElement, {endpoint, formKey, fallbackContacts, ...}) → {send, form}
+ *
+ * Что делает:
+ *  - запоминает метки первого входа (utm_*, страница, откуда пришли) на 30 дней;
+ *  - шлёт POST {endpoint}/{formKey} с метками, ловушкой для роботов и ключом повтора;
+ *  - «спасибо» показывает только после ответа CRM;
+ *  - при сбое оставляет введённое и показывает запасные контакты;
+ *  - введённое хранится черновиком в браузере, пока заявка не принята.
+ *
+ * Параметры attach:
+ *  endpoint          адрес приёма без ключа, напр. https://crm.example.ru/api/v1/Prirost/inquiry
+ *  formKey           ключ формы из CRM («Формы заявок»)
+ *  fallbackContacts  запасные способы связи: [{label, href?}] или строка
+ *  manual            true — страница сама проверяет поля и зовёт controller.send(); иначе
+ *                    скрипт сам ловит submit
+ *  done              элемент «спасибо» (по умолчанию [data-prirost-done] на странице)
+ *  onSuccess(form)   свой показ «спасибо» вместо стандартного
+ *  timeoutMs         ожидание ответа CRM, по умолчанию 15000
+ *
+ * Поля формы читаются по name: name, venue, city, phone, email, telegram и «contact»
+ * (телефон или ник Telegram — разбирается так же, как на сайте агентства); прочие простые
+ * поля уходят в заявку как есть. Ответ 400 с ошибками по полям показывается у полей
+ * (элемент с id «<id поля>-err»).
+ */
+(function (global) {
+    'use strict';
+
+    var STORAGE_KEY = 'prirost-utm';
+    var DRAFT_PREFIX = 'prirost-draft:';
+    var TTL_MS = 30 * 24 * 60 * 60 * 1000;
+    var UTM_NAMES = ['source', 'medium', 'campaign', 'content', 'term'];
+    var SKIP_TYPES = {submit: 1, button: 1, reset: 1, file: 1, password: 1, image: 1};
+    var CONTACT_ERROR_FIELDS = {phone: 1, telegram: 1, email: 1};
+    var DEFAULT_ERROR = 'Не получилось отправить заявку.';
+
+    function storageGet(key) {
+        try { return global.localStorage.getItem(key); } catch (e) { return null; }
+    }
+
+    function storageSet(key, value) {
+        try { global.localStorage.setItem(key, value); } catch (e) { /* приватный режим */ }
+    }
+
+    function storageRemove(key) {
+        try { global.localStorage.removeItem(key); } catch (e) { /* приватный режим */ }
+    }
+
+    /** Метки первого входа: хранятся 30 дней; метки из ссылки заменяют только пустой первый вход. */
+    function captureUtm() {
+        var now = Date.now();
+        var stored = null;
+
+        try { stored = JSON.parse(storageGet(STORAGE_KEY) || 'null'); } catch (e) { stored = null; }
+
+        if (stored && (!stored.savedAt || now - stored.savedAt > TTL_MS)) {
+            stored = null;
+        }
+
+        var params = new URLSearchParams(global.location.search);
+        var utm = {};
+        var found = false;
+
+        UTM_NAMES.forEach(function (name) {
+            var value = params.get('utm_' + name);
+
+            if (value) {
+                utm[name] = value.slice(0, 255);
+                found = true;
+            }
+        });
+
+        var hasStoredUtm = stored && stored.utm && Object.keys(stored.utm).length > 0;
+
+        if (!stored || (found && !hasStoredUtm)) {
+            stored = {
+                utm: utm,
+                landingPage: global.location.href.slice(0, 1000),
+                referrer: (global.document.referrer || '').slice(0, 1000),
+                savedAt: now
+            };
+            storageSet(STORAGE_KEY, JSON.stringify(stored));
+        }
+
+        return stored;
+    }
+
+    /** Телефон или ник Telegram — те же правила, что в проверке формы на сайте агентства. */
+    function parseContact(value) {
+        var text = String(value || '').trim();
+        var digits = text.replace(/\D/g, '');
+        var isPhone = /^[+\d\s\-()]+$/.test(text) && digits.length >= 10 && digits.length <= 12;
+        var isTelegram = /^(@|(https?:\/\/)?t\.me\/)[A-Za-z0-9_]{4,32}$/i.test(text);
+
+        if (isPhone) { return {phone: text}; }
+        if (isTelegram) { return {telegram: text}; }
+
+        return text ? {phone: text} : {};
+    }
+
+    function randomKey() {
+        var bytes = new Uint8Array(16);
+
+        if (global.crypto && global.crypto.getRandomValues) {
+            global.crypto.getRandomValues(bytes);
+        } else {
+            for (var i = 0; i < bytes.length; i++) { bytes[i] = Math.floor(Math.random() * 256); }
+        }
+
+        return 'k' + Array.prototype.map.call(bytes, function (b) {
+            return ('0' + b.toString(16)).slice(-2);
+        }).join('');
+    }
+
+    function fieldElements(form) {
+        return Array.prototype.filter.call(form.elements, function (el) {
+            return el.name && el.name !== 'hp' && !SKIP_TYPES[el.type] && el.tagName !== 'BUTTON';
+        });
+    }
+
+    function readFields(form) {
+        var result = {};
+
+        fieldElements(form).forEach(function (el) {
+            if (el.type === 'checkbox') {
+                result[el.name] = !!el.checked;
+            } else if (el.type === 'radio') {
+                if (el.checked) { result[el.name] = el.value; }
+            } else {
+                result[el.name] = String(el.value || '').trim();
+            }
+        });
+
+        return result;
+    }
+
+    function buildBody(form, trap, tracking, key) {
+        var fields = readFields(form);
+        var body = {};
+
+        Object.keys(fields).forEach(function (name) {
+            if (/^[A-Za-z0-9_\-]{1,50}$/.test(name) && name !== 'contact') {
+                body[name] = fields[name];
+            }
+        });
+
+        if ('contact' in fields) {
+            var parsed = parseContact(fields.contact);
+
+            if (parsed.phone) { body.phone = parsed.phone; }
+            if (parsed.telegram) { body.telegram = parsed.telegram; }
+        }
+
+        ['name', 'venue', 'city', 'phone', 'email', 'telegram'].forEach(function (name) {
+            if (body[name] === '') { delete body[name]; }
+        });
+
+        body.utm = tracking.utm || {};
+        body.landingPage = tracking.landingPage || global.location.href;
+        body.referrer = tracking.referrer || '';
+        body.idempotencyKey = key;
+        body.hp = trap.value || '';
+
+        return body;
+    }
+
+    function makeTrap(form) {
+        var existing = form.querySelector('input[name="hp"]');
+
+        if (existing) { return existing; }
+
+        var wrap = global.document.createElement('div');
+        wrap.setAttribute('aria-hidden', 'true');
+        wrap.style.cssText = 'position:absolute;left:-10000px;top:auto;width:1px;height:1px;overflow:hidden';
+
+        var trap = global.document.createElement('input');
+        trap.type = 'text';
+        trap.name = 'hp';
+        trap.tabIndex = -1;
+        trap.setAttribute('autocomplete', 'off');
+        wrap.appendChild(trap);
+        form.appendChild(wrap);
+
+        return trap;
+    }
+
+    function normalizeContacts(value) {
+        if (!value) { return []; }
+        if (typeof value === 'string') { return [{label: value}]; }
+
+        return value.map(function (item) { return typeof item === 'string' ? {label: item} : item; });
+    }
+
+    function attach(form, options) {
+        options = options || {};
+
+        var endpoint = String(options.endpoint || '').replace(/\/+$/, '');
+        var formKey = options.formKey;
+        var timeoutMs = options.timeoutMs || 15000;
+        var doc = global.document;
+        var tracking = captureUtm();
+        var trap = makeTrap(form);
+        var button = form.querySelector('button[type="submit"], input[type="submit"]');
+        var buttonHtml = button ? button.innerHTML : '';
+        var buttonValue = button && button.tagName === 'INPUT' ? button.value : null;
+        var draftKey = DRAFT_PREFIX + formKey;
+        var idempotencyKey = randomKey();
+        var sending = false;
+        var errorBox = null;
+
+        function doneElement() {
+            if (options.done && options.done.nodeType) { return options.done; }
+
+            return doc.querySelector(options.done || '[data-prirost-done]');
+        }
+
+        function saveDraft() {
+            var fields = readFields(form);
+
+            Object.keys(fields).forEach(function (name) {
+                if (typeof fields[name] !== 'string') { delete fields[name]; }
+            });
+
+            storageSet(draftKey, JSON.stringify(fields));
+        }
+
+        function restoreDraft() {
+            var draft = null;
+
+            try { draft = JSON.parse(storageGet(draftKey) || 'null'); } catch (e) { draft = null; }
+
+            if (!draft) { return; }
+
+            fieldElements(form).forEach(function (el) {
+                if (typeof draft[el.name] === 'string' && el.type !== 'checkbox' && el.type !== 'radio' && !el.value) {
+                    el.value = draft[el.name];
+                }
+            });
+        }
+
+        function setBusy(busy) {
+            sending = busy;
+
+            if (!button) { return; }
+
+            button.disabled = busy;
+
+            if (!busy) {
+                if (buttonValue !== null) { button.value = buttonValue; } else { button.innerHTML = buttonHtml; }
+            }
+        }
+
+        function clearMessages() {
+            if (errorBox && errorBox.parentNode) { errorBox.parentNode.removeChild(errorBox); }
+
+            errorBox = null;
+
+            Array.prototype.forEach.call(form.querySelectorAll('[aria-invalid="true"]'), function (el) {
+                el.removeAttribute('aria-invalid');
+
+                var err = el.id && doc.getElementById(el.id + '-err');
+
+                if (err) { err.textContent = ''; err.hidden = true; }
+            });
+        }
+
+        /** Запасные способы связи: форма остаётся на месте со всем введённым. */
+        function showFailure(message) {
+            clearMessages();
+
+            errorBox = doc.createElement('div');
+            errorBox.className = 'prirost-form-error';
+            errorBox.setAttribute('role', 'alert');
+            errorBox.tabIndex = -1;
+
+            var text = doc.createElement('p');
+            text.textContent = message || DEFAULT_ERROR;
+            errorBox.appendChild(text);
+
+            var contacts = normalizeContacts(options.fallbackContacts);
+
+            if (contacts.length) {
+                var line = doc.createElement('p');
+                line.appendChild(doc.createTextNode('Напишите или позвоните нам: '));
+
+                contacts.forEach(function (contact, i) {
+                    if (i) { line.appendChild(doc.createTextNode(', ')); }
+
+                    if (contact.href && contact.label && contact.href.charAt(0) !== '[') {
+                        var link = doc.createElement('a');
+                        link.href = contact.href;
+                        link.textContent = contact.label;
+                        line.appendChild(link);
+                    } else {
+                        line.appendChild(doc.createTextNode(contact.label || contact.href || ''));
+                    }
+                });
+
+                errorBox.appendChild(line);
+            }
+
+            var retry = doc.createElement('p');
+            retry.textContent = 'Введённое сохранено — можно нажать кнопку ещё раз.';
+            errorBox.appendChild(retry);
+
+            form.parentNode.insertBefore(errorBox, form.nextSibling);
+
+            try { errorBox.focus(); } catch (e) { /* без фокуса */ }
+        }
+
+        function showFieldErrors(errors) {
+            clearMessages();
+
+            var first = null;
+            var other = [];
+
+            Object.keys(errors).forEach(function (name) {
+                var el = form.elements[name];
+
+                if (!el && CONTACT_ERROR_FIELDS[name]) { el = form.elements.contact; }
+
+                var err = el && el.id && doc.getElementById(el.id + '-err');
+
+                if (el && err) {
+                    el.setAttribute('aria-invalid', 'true');
+                    err.textContent = errors[name];
+                    err.hidden = false;
+                    first = first || el;
+                } else {
+                    other.push(errors[name]);
+                }
+            });
+
+            if (other.length) { showFailure(other.join(' ')); }
+            if (first) { first.focus(); }
+        }
+
+        function showDone() {
+            clearMessages();
+            storageRemove(draftKey);
+            idempotencyKey = randomKey();
+
+            if (typeof options.onSuccess === 'function') {
+                options.onSuccess(form);
+
+                return;
+            }
+
+            var done = doneElement();
+
+            form.hidden = true;
+
+            if (done) {
+                done.hidden = false;
+
+                try { done.focus({preventScroll: true}); } catch (e) { try { done.focus(); } catch (e2) { /* без фокуса */ } }
+            }
+        }
+
+        function send() {
+            if (sending) { return; }
+
+            setBusy(true);
+            clearMessages();
+            saveDraft();
+
+            var body = buildBody(form, trap, tracking, idempotencyKey);
+            var controller = global.AbortController ? new global.AbortController() : null;
+            var timer = controller ? setTimeout(function () { controller.abort(); }, timeoutMs) : null;
+
+            var request = global.fetch(endpoint + '/' + encodeURIComponent(formKey), {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+                body: JSON.stringify(body),
+                signal: controller ? controller.signal : undefined
+            });
+
+            return request.then(function (response) {
+                return response.json().catch(function () { return {}; }).then(function (data) {
+                    return {status: response.status, data: data};
+                });
+            }).then(function (result) {
+                if (timer) { clearTimeout(timer); }
+
+                setBusy(false);
+
+                if (result.status === 200 || result.status === 201) {
+                    showDone();
+                } else if (result.status === 400 && result.data && result.data.errors) {
+                    showFieldErrors(result.data.errors);
+                } else if (result.status === 429) {
+                    showFailure('Слишком много заявок подряд. Попробуйте через минуту.');
+                } else {
+                    showFailure(DEFAULT_ERROR);
+                }
+            }).catch(function () {
+                if (timer) { clearTimeout(timer); }
+
+                setBusy(false);
+                showFailure(DEFAULT_ERROR);
+            });
+        }
+
+        restoreDraft();
+        form.addEventListener('input', saveDraft);
+
+        if (!options.manual) {
+            form.addEventListener('submit', function (event) {
+                event.preventDefault();
+                send();
+            });
+        }
+
+        return {send: send, form: form};
+    }
+
+    global.PrirostForm = {
+        attach: attach,
+        parseContact: parseContact,
+        captureUtm: captureUtm
+    };
+}(window));
+</script>
+<!-- prirost-form:end -->
 <script>
 (function(){
 'use strict';
@@ -1407,7 +1834,8 @@ hdr();
 function start(){requestAnimationFrame(function(){requestAnimationFrame(function(){root.classList.remove('pre')})})}
 if(document.fonts&&document.fonts.ready){var t0=setTimeout(start,800);document.fonts.ready.then(function(){clearTimeout(t0);start()})}else{start()}
 
-/* форма: макет, заявка никуда не уходит */
+/* форма: заявка уходит в CRM (site-form.js) */
+var prirostCtl=PrirostForm.attach($('#lead'), Object.assign({"endpoint": "https://crm.prirostagency.ru/api/v1/Prirost/inquiry", "formKey": "1891843eb69362891eb7511164945b06", "fallbackContacts": [{"label": "+7 916 611-30-50", "href": "tel:+79166113050"}, {"label": "Telegram", "href": "https://t.me/+79166113050"}, {"label": "MAX — по номеру +7 916 611-30-50"}, {"label": "info@prirostagency.ru", "href": "mailto:info@prirostagency.ru"}]}, {manual:true, done:$('#done')}));
 var form=$('#lead'), done=$('#done');
 function setErr(inp,msg){var er=document.getElementById(inp.id+'-err');inp.setAttribute('aria-invalid','true');er.textContent=msg;er.hidden=false}
 function clearErr(inp){var er=document.getElementById(inp.id+'-err');inp.removeAttribute('aria-invalid');er.textContent='';er.hidden=true}
@@ -1423,7 +1851,7 @@ form.addEventListener('submit',function(e){
   if(first){first.focus();return}
   var b=form.querySelector('button[type="submit"]');
   b.disabled=true;b.innerHTML='<span><span class="spin" aria-hidden="true"></span>Отправляю…</span>';
-  setTimeout(function(){form.hidden=true;done.hidden=false;try{done.focus({preventScroll:true})}catch(_){done.focus()}},900);
+  prirostCtl.send();
 });
 
 /* cookie-баннер: выбор запоминается в браузере; «Настройки cookie» в подвале открывают баннер снова */
